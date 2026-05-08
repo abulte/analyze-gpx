@@ -7,4 +7,9 @@ dependencies = [
     "gpxpy",
     "srtm.py",
     "minicli>=0.5.3",
+    "httpx",
+    "python-dotenv",
 ]
+
+[tool.setuptools]
+py-modules = ["server"]

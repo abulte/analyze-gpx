@@ -1,11 +1,26 @@
 #!/usr/bin/env python3
+import logging
 import math
+import os
+from datetime import datetime, timezone, timedelta
+
 import gpxpy
+import httpx
 import srtm
+from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+load_dotenv()
 
 mcp = FastMCP("gpx-elevation")
 _elev_data = srtm.get_data()
+
+_PIRATE_WEATHER_KEY = os.getenv("PIRATEWEATHER_API_KEY")
+_PIRATE_WEATHER_URL = "https://api.pirateweather.net/forecast"
+_FORECAST_HORIZON_DAYS = 7
+_WEATHER_SAMPLE_KM = 25.0
 
 # Climb detection thresholds
 _MIN_GRADE = 0.02        # minimum average gradient (fraction, not %)
@@ -52,11 +67,7 @@ def _rdp(pts, epsilon):
 
 
 def _find_climbs(pts):
-    """pts: list of (dist_m, elev_m). Returns climbs sorted by gain descending.
-
-    Uses RDP simplification to remove GPS noise, then walks segments with a
-    fractional descent tolerance to detect and separate back-to-back climbs.
-    """
+    """pts: list of (dist_m, elev_m). Returns climbs sorted by gain descending."""
     simplified = _rdp(pts, _RDP_EPSILON)
     if len(simplified) < 2:
         return []
@@ -112,10 +123,7 @@ def _find_climbs(pts):
 
 
 def _sample_elevation(pts, sample_m):
-    """Resample (dist_m, elev_m) at regular sample_m intervals via linear interpolation.
-
-    Returns [[km, elev_m], ...] from 0 to the end of the route.
-    """
+    """Resample (dist_m, elev_m) at regular sample_m intervals via linear interpolation."""
     if not pts:
         return []
     total = pts[-1][0]
@@ -137,18 +145,103 @@ def _sample_elevation(pts, sample_m):
     return result
 
 
+def _interpolate_latlon(raw_pts, target_m):
+    """Linear interpolation of lat/lon at target_m distance along raw_pts."""
+    j = 0
+    while j < len(raw_pts) - 1 and raw_pts[j + 1][0] <= target_m:
+        j += 1
+    if j >= len(raw_pts) - 1:
+        _, lat, lon, _ = raw_pts[-1]
+        return lat, lon
+    d1, lat1, lon1, _ = raw_pts[j]
+    d2, lat2, lon2, _ = raw_pts[j + 1]
+    t = (target_m - d1) / (d2 - d1) if d2 != d1 else 0.0
+    return lat1 + t * (lat2 - lat1), lon1 + t * (lon2 - lon1)
+
+
+def _fetch_weather(lat, lon, dt: datetime) -> dict:
+    """Fetch Pirate Weather hourly block closest to dt."""
+    ts = int(dt.timestamp())
+    now = datetime.now(timezone.utc)
+
+    if dt.tzinfo is None:
+        dt = dt.astimezone(timezone.utc)
+
+    if dt < now:
+        url = f"{_PIRATE_WEATHER_URL}/{_PIRATE_WEATHER_KEY}/{lat:.5f},{lon:.5f},{ts}"
+    else:
+        url = f"{_PIRATE_WEATHER_URL}/{_PIRATE_WEATHER_KEY}/{lat:.5f},{lon:.5f}"
+
+    resp = httpx.get(url, params={"units": "si", "exclude": "daily,alerts,flags,minutely"}, timeout=10)
+    resp.raise_for_status()
+    data = resp.json()
+
+    hourly = data.get("hourly", {}).get("data", [])
+    if not hourly:
+        return {}
+    return min(hourly, key=lambda h: abs(h["time"] - ts))
+
+
+def _weather_waypoints(raw_pts, start_dt: datetime, speed_kmh: float) -> list[dict]:
+    """Sample weather every _WEATHER_SAMPLE_KM along the route."""
+    total_m = raw_pts[-1][0]
+    sample_m = _WEATHER_SAMPLE_KM * 1000
+    waypoints = []
+    target = 0.0
+    while target <= total_m + 1e-9:
+        lat, lon = _interpolate_latlon(raw_pts, target)
+        elapsed_h = (target / 1000) / speed_kmh
+        dt = start_dt + timedelta(hours=elapsed_h)
+        h = _fetch_weather(lat, lon, dt)
+        waypoints.append({
+            "dist_km": round(target / 1000, 1),
+            "time": dt.strftime("%H:%M"),
+            "temp_c": h.get("temperature"),
+            "feels_like_c": h.get("apparentTemperature"),
+            "wind_ms": h.get("windSpeed"),
+            "wind_bearing": h.get("windBearing"),
+            "precip_prob": h.get("precipProbability"),
+            "cloud_cover": h.get("cloudCover"),
+            "summary": h.get("summary"),
+        })
+        target += sample_m
+    return waypoints
+
+
+def _parse_start_dt(s: str) -> datetime:
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.astimezone()
+    return dt
+
+
 @mcp.tool()
-def analyze_gpx(path_or_content: str, sample_distance_m: int = 100) -> dict:
-    """Analyze a GPX file: distance, elevation stats, top climbs, and elevation profile.
+def analyze_gpx(
+    path_or_content: str,
+    sample_distance_m: int = 100,
+    start_dt: str = "",
+    speed_kmh: float = 20.0,
+) -> dict:
+    """Analyze a GPX file: distance, elevation stats, top climbs, elevation profile, and optional weather.
 
     Args:
         path_or_content: Local file path or raw GPX XML content.
         sample_distance_m: Distance between elevation profile samples in metres (default 100).
-
-    Returns a dict with keys: distance_km, elevation_gain_m, elevation_loss_m,
-    min_elev_m, max_elev_m, climbs, elevation_profile.
-    elevation_profile is a list of [km, elev_m] pairs sampled every sample_distance_m.
+        start_dt: ISO datetime for the ride start (e.g. "2026-05-10T09:00"). If provided,
+                  fetches Pirate Weather at waypoints every 25 km. Must be within
+                  7 days in the future, or in the past (time machine).
+        speed_kmh: Average riding speed in km/h for estimating arrival times (default 20).
     """
+    if start_dt:
+        dt = _parse_start_dt(start_dt)
+        now = datetime.now(timezone.utc)
+        horizon = now + timedelta(days=_FORECAST_HORIZON_DAYS)
+        if dt > horizon:
+            raise ValueError(
+                f"start_dt is more than {_FORECAST_HORIZON_DAYS} days in the future "
+                f"(forecast horizon is {_FORECAST_HORIZON_DAYS} days)"
+            )
+
     if path_or_content.lstrip().startswith("<"):
         gpx = gpxpy.parse(path_or_content)
     else:
@@ -166,12 +259,18 @@ def analyze_gpx(path_or_content: str, sample_distance_m: int = 100) -> dict:
     if not raw:
         return {"error": "No track points found."}
 
+    # (dist_m, lat, lon, elev_m) — kept for weather lat/lon interpolation
+    raw_pts: list[tuple[float, float, float, float]] = []
+    # (dist_m, elev_m) — used for climb detection and elevation profile
     pts: list[tuple[float, float]] = []
+
     cum = 0.0
     prev = raw[0]
+    raw_pts.append((0.0, prev.latitude, prev.longitude, prev.elevation or 0.0))
     pts.append((0.0, prev.elevation or 0.0))
     for pt in raw[1:]:
         cum += _haversine(prev.latitude, prev.longitude, pt.latitude, pt.longitude)
+        raw_pts.append((cum, pt.latitude, pt.longitude, pt.elevation or 0.0))
         pts.append((cum, pt.elevation or 0.0))
         prev = pt
 
@@ -179,7 +278,7 @@ def analyze_gpx(path_or_content: str, sample_distance_m: int = 100) -> dict:
     gain = sum(max(pts[i + 1][1] - pts[i][1], 0) for i in range(len(pts) - 1))
     loss = sum(max(pts[i][1] - pts[i + 1][1], 0) for i in range(len(pts) - 1))
 
-    return {
+    result = {
         "distance_km": round(cum / 1000, 1),
         "elevation_gain_m": round(gain),
         "elevation_loss_m": round(loss),
@@ -188,6 +287,11 @@ def analyze_gpx(path_or_content: str, sample_distance_m: int = 100) -> dict:
         "climbs": _find_climbs(pts),
         "elevation_profile": _sample_elevation(pts, sample_distance_m),
     }
+
+    if start_dt:
+        result["weather"] = _weather_waypoints(raw_pts, dt, speed_kmh)
+
+    return result
 
 
 if __name__ == "__main__":
