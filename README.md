@@ -8,7 +8,7 @@ GPX route analysis: elevation profile, climb detection, and weather forecast. Ru
 uv sync
 ```
 
-Add `PIRATEWEATHER_API_KEY` to `.env` for weather support (keys at [pirateweather.net](https://pirateweather.net)):
+For weather support, create a `.env` with your Pirate Weather key (get one at [pirateweather.net](https://pirateweather.net)):
 
 ```
 PIRATEWEATHER_API_KEY=your_key_here
