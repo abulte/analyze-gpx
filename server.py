@@ -111,10 +111,44 @@ def _find_climbs(pts):
     return sorted(climbs, key=lambda c: c["gain_m"], reverse=True)
 
 
+def _sample_elevation(pts, sample_m):
+    """Resample (dist_m, elev_m) at regular sample_m intervals via linear interpolation.
+
+    Returns [[km, elev_m], ...] from 0 to the end of the route.
+    """
+    if not pts:
+        return []
+    total = pts[-1][0]
+    result = []
+    target = 0.0
+    j = 0
+    while target <= total + 1e-9:
+        while j < len(pts) - 1 and pts[j + 1][0] <= target:
+            j += 1
+        if j >= len(pts) - 1:
+            elev = pts[-1][1]
+        else:
+            d1, e1 = pts[j]
+            d2, e2 = pts[j + 1]
+            t = (target - d1) / (d2 - d1) if d2 != d1 else 0.0
+            elev = e1 + t * (e2 - e1)
+        result.append([round(target / 1000, 2), round(elev, 1)])
+        target += sample_m
+    return result
+
+
 @mcp.tool()
-def analyze_gpx(path_or_content: str) -> str:
-    """Analyze a GPX file: distance, elevation stats, and top 5 climbs.
-    Pass either a local file path or raw GPX XML content."""
+def analyze_gpx(path_or_content: str, sample_distance_m: int = 100) -> dict:
+    """Analyze a GPX file: distance, elevation stats, top climbs, and elevation profile.
+
+    Args:
+        path_or_content: Local file path or raw GPX XML content.
+        sample_distance_m: Distance between elevation profile samples in metres (default 100).
+
+    Returns a dict with keys: distance_km, elevation_gain_m, elevation_loss_m,
+    min_elev_m, max_elev_m, climbs, elevation_profile.
+    elevation_profile is a list of [km, elev_m] pairs sampled every sample_distance_m.
+    """
     if path_or_content.lstrip().startswith("<"):
         gpx = gpxpy.parse(path_or_content)
     else:
@@ -130,7 +164,7 @@ def analyze_gpx(path_or_content: str) -> str:
         for pt in seg.points
     ]
     if not raw:
-        return "No track points found."
+        return {"error": "No track points found."}
 
     pts: list[tuple[float, float]] = []
     cum = 0.0
@@ -145,24 +179,15 @@ def analyze_gpx(path_or_content: str) -> str:
     gain = sum(max(pts[i + 1][1] - pts[i][1], 0) for i in range(len(pts) - 1))
     loss = sum(max(pts[i][1] - pts[i + 1][1], 0) for i in range(len(pts) - 1))
 
-    lines = [
-        f"Distance:       {cum / 1000:.1f} km",
-        f"Elevation gain: {gain:.0f} m",
-        f"Elevation loss: {loss:.0f} m",
-        f"Min elevation:  {min(elevs):.0f} m",
-        f"Max elevation:  {max(elevs):.0f} m",
-        "",
-        "Top climbs:",
-    ]
-    for k, c in enumerate(_find_climbs(pts), 1):
-        lines.append(
-            f"  {k}. {c['start_km']:.1f} km  —  "
-            f"{c['len_km']:.1f} km · {c['gain_m']:.0f} m · {c['pct']:.1f}%"
-        )
-    if len(lines) == 7:
-        lines.append("  None detected.")
-
-    return "\n".join(lines)
+    return {
+        "distance_km": round(cum / 1000, 1),
+        "elevation_gain_m": round(gain),
+        "elevation_loss_m": round(loss),
+        "min_elev_m": round(min(elevs)),
+        "max_elev_m": round(max(elevs)),
+        "climbs": _find_climbs(pts),
+        "elevation_profile": _sample_elevation(pts, sample_distance_m),
+    }
 
 
 if __name__ == "__main__":

@@ -6,4 +6,5 @@ dependencies = [
     "mcp[cli]",
     "gpxpy",
     "srtm.py",
+    "minicli>=0.5.3",
 ]
